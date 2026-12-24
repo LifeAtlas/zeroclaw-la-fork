@@ -166,7 +166,6 @@ struct AnthropicUsage {
     #[serde(default)]
     output_tokens: Option<u64>,
     #[serde(default)]
-    #[allow(dead_code)]
     cache_creation_input_tokens: Option<u64>,
     #[serde(default)]
     cache_read_input_tokens: Option<u64>,
@@ -521,6 +520,7 @@ impl AnthropicProvider {
             input_tokens: u.input_tokens,
             output_tokens: u.output_tokens,
             cached_input_tokens: u.cache_read_input_tokens,
+            cache_write_tokens: u.cache_creation_input_tokens,
         });
 
         for block in response.content {
@@ -595,6 +595,7 @@ impl AnthropicProvider {
         let mut tool_id: Option<String> = None;
         let mut tool_name: Option<String> = None;
         let mut tool_input_json = String::new();
+        let mut usage = TokenUsage::default();
 
         while let Ok(Some(line)) = lines.next_line().await {
             let line = line.trim().to_string();
@@ -620,15 +621,12 @@ impl AnthropicProvider {
                         .and_then(|m| m.get("model"))
                         .and_then(|m| m.as_str())
                         .unwrap_or("unknown");
-                    let input_tokens = event
-                        .get("message")
-                        .and_then(|m| m.get("usage"))
-                        .and_then(|u| u.get("input_tokens"))
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0);
+                    if let Some(start_usage) = event.get("message").and_then(|m| m.get("usage")) {
+                        Self::merge_anthropic_usage(&mut usage, start_usage);
+                    }
                     tracing::debug!(
                         model = %model,
-                        input_tokens = input_tokens,
+                        input_tokens = usage.input_tokens.unwrap_or(0),
                         "Anthropic stream: message_start"
                     );
                 }
@@ -712,26 +710,25 @@ impl AnthropicProvider {
                         .and_then(|d| d.get("stop_reason"))
                         .and_then(|s| s.as_str())
                         .unwrap_or("none");
-                    let output_tokens = event
-                        .get("usage")
-                        .and_then(|u| u.get("output_tokens"))
-                        .and_then(|t| t.as_u64())
-                        .unwrap_or(0);
+                    if let Some(delta_usage) = event.get("usage") {
+                        Self::merge_anthropic_usage(&mut usage, delta_usage);
+                    }
                     if stop_reason == "max_tokens" {
                         tracing::warn!(
-                            output_tokens = output_tokens,
+                            output_tokens = usage.output_tokens.unwrap_or(0),
                             "Anthropic response truncated: hit max_tokens limit. Increase provider_max_tokens in config."
                         );
                     } else {
                         tracing::debug!(
                             stop_reason = %stop_reason,
-                            output_tokens = output_tokens,
+                            output_tokens = usage.output_tokens.unwrap_or(0),
                             "Anthropic stream: message_delta"
                         );
                     }
                 }
                 "message_stop" => {
                     tracing::debug!("Anthropic stream: message_stop");
+                    Self::emit_stream_usage(&usage, tx).await;
                     let _ = tx.send(Ok(StreamEvent::Final)).await;
                     return;
                 }
@@ -748,7 +745,39 @@ impl AnthropicProvider {
             }
         }
 
+        Self::emit_stream_usage(&usage, tx).await;
         let _ = tx.send(Ok(StreamEvent::Final)).await;
+    }
+
+    fn merge_anthropic_usage(usage: &mut TokenUsage, raw: &serde_json::Value) {
+        if let Some(value) = raw.get("input_tokens").and_then(|t| t.as_u64()) {
+            usage.input_tokens = Some(value);
+        }
+        if let Some(value) = raw.get("output_tokens").and_then(|t| t.as_u64()) {
+            usage.output_tokens = Some(value);
+        }
+        if let Some(value) = raw.get("cache_read_input_tokens").and_then(|t| t.as_u64()) {
+            usage.cached_input_tokens = Some(value);
+        }
+        if let Some(value) = raw
+            .get("cache_creation_input_tokens")
+            .and_then(|t| t.as_u64())
+        {
+            usage.cache_write_tokens = Some(value);
+        }
+    }
+
+    async fn emit_stream_usage(
+        usage: &TokenUsage,
+        tx: &tokio::sync::mpsc::Sender<StreamResult<StreamEvent>>,
+    ) {
+        if usage.input_tokens.is_some()
+            || usage.output_tokens.is_some()
+            || usage.cached_input_tokens.is_some()
+            || usage.cache_write_tokens.is_some()
+        {
+            let _ = tx.send(Ok(StreamEvent::Usage(usage.clone()))).await;
+        }
     }
 }
 
@@ -1893,6 +1922,26 @@ mod tests {
     }
 
     #[test]
+    fn native_response_parses_cache_tokens() {
+        let json = r#"{
+            "content": [{"type": "text", "text": "Hello"}],
+            "usage": {
+                "input_tokens": 11,
+                "output_tokens": 5,
+                "cache_read_input_tokens": 7,
+                "cache_creation_input_tokens": 3
+            }
+        }"#;
+        let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
+        let result = AnthropicProvider::parse_native_response(resp);
+        let usage = result.usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cached_input_tokens, Some(7));
+        assert_eq!(usage.cache_write_tokens, Some(3));
+    }
+
+    #[test]
     fn native_response_parses_without_usage() {
         let json = r#"{"content": [{"type": "text", "text": "Hello"}]}"#;
         let resp: NativeChatResponse = serde_json::from_str(json).unwrap();
@@ -2127,5 +2176,64 @@ mod tests {
                 window[0].role
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stream_emits_usage_including_cache_tokens() {
+        use axum::{Router, routing::post};
+        use futures_util::StreamExt;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    concat!(
+                        "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-4-6\",\"usage\":{\"input_tokens\":11,\"cache_read_input_tokens\":7,\"cache_creation_input_tokens\":3}}}\n\n",
+                        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}\n\n",
+                        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":5}}\n\n",
+                        "data: {\"type\":\"message_stop\"}\n\n",
+                    ),
+                )
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let provider = AnthropicProvider {
+            credential: Some("test-key".to_string()),
+            base_url: format!("http://{addr}"),
+            max_tokens: 64,
+        };
+        let messages = [ChatMessage {
+            role: "user".to_string(),
+            content: "hello".to_string(),
+        }];
+        let mut stream = provider.stream_chat(
+            ProviderChatRequest {
+                messages: &messages,
+                tools: None,
+            },
+            "claude-sonnet-4-6",
+            Some(0.0),
+            StreamOptions::new(true),
+        );
+
+        let mut usage = None;
+        while let Some(event) = stream.next().await {
+            if let Ok(StreamEvent::Usage(found)) = event {
+                usage = Some(found);
+            }
+        }
+        let usage = usage.expect("stream should emit usage");
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cached_input_tokens, Some(7));
+        assert_eq!(usage.cache_write_tokens, Some(3));
     }
 }

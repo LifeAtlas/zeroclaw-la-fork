@@ -1062,7 +1062,7 @@ impl Agent {
         let effective_model = self.classify_model(user_message);
 
         // ── Turn loop ──────────────────────────────────────────────────
-        for _ in 0..self.config.max_tool_iterations {
+        for iteration in 0..self.config.max_tool_iterations {
             // Early exit if the caller cancelled this turn (e.g. user abort)
             if cancel_token
                 .as_ref()
@@ -1135,6 +1135,7 @@ impl Agent {
 
             let mut streamed_text = String::new();
             let mut streamed_tool_calls: Vec<zeroclaw_providers::traits::ToolCall> = Vec::new();
+            let mut streamed_usage: Option<zeroclaw_providers::traits::TokenUsage> = None;
             let mut got_stream = false;
             let mut pre_executed_call_ids: HashMap<String, VecDeque<String>> = HashMap::new();
             let mut was_cancelled = false;
@@ -1217,6 +1218,9 @@ impl Agent {
                                 })
                                 .await;
                         }
+                        zeroclaw_providers::traits::StreamEvent::Usage(usage) => {
+                            streamed_usage = Some(usage);
+                        }
                         zeroclaw_providers::traits::StreamEvent::Final => break,
                     },
                     Err(_) => break,
@@ -1248,7 +1252,7 @@ impl Agent {
                 zeroclaw_providers::ChatResponse {
                     text: Some(streamed_text),
                     tool_calls: streamed_tool_calls,
-                    usage: None,
+                    usage: streamed_usage,
                     reasoning_content: None,
                 }
             } else {

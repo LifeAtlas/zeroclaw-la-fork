@@ -545,6 +545,7 @@ struct StreamedChatOutcome {
     response_text: String,
     tool_calls: Vec<ToolCall>,
     forwarded_live_deltas: bool,
+    usage: Option<zeroclaw_providers::traits::TokenUsage>,
 }
 
 async fn consume_provider_streaming_response(
@@ -587,6 +588,9 @@ async fn consume_provider_streaming_response(
         let event = event_result.map_err(|err| anyhow::anyhow!("provider stream error: {err}"))?;
         match event {
             StreamEvent::Final => break,
+            StreamEvent::Usage(usage) => {
+                outcome.usage = Some(usage);
+            }
             StreamEvent::ToolCall(tool_call) => {
                 outcome.tool_calls.push(tool_call);
                 suppress_forwarding = true;
@@ -1123,7 +1127,7 @@ pub async fn run_tool_call_loop(
                     Ok(zeroclaw_providers::ChatResponse {
                         text: Some(streamed.response_text),
                         tool_calls: streamed.tool_calls,
-                        usage: None,
+                        usage: streamed.usage,
                         reasoning_content: None,
                     })
                 }
@@ -7311,6 +7315,7 @@ Let me check the result."#;
                     input_tokens: Some(1_000),
                     output_tokens: Some(200),
                     cached_input_tokens: None,
+                    cache_write_tokens: None,
                 }),
                 reasoning_content: None,
             }]))),
@@ -7480,6 +7485,7 @@ Let me check the result."#;
                     input_tokens: Some(500),
                     output_tokens: Some(100),
                     cached_input_tokens: None,
+                    cache_write_tokens: None,
                 }),
                 reasoning_content: None,
             }]))),
@@ -7561,5 +7567,84 @@ Let me check the result."#;
             \n  web_search: zc-receipt-200-bbb\
             \n  file_read: zc-receipt-300-ccc";
         assert_eq!(result, expected);
+    }
+
+    #[tokio::test]
+    async fn consume_provider_keeps_streamed_usage() {
+        use super::consume_provider_streaming_response;
+        use async_trait::async_trait;
+        use zeroclaw_api::provider::{StreamChunk, StreamEvent, StreamOptions};
+        use zeroclaw_providers::traits::TokenUsage;
+        use zeroclaw_providers::{ChatRequest, ChatResponse, Provider};
+
+        struct UsageStreamProvider;
+
+        #[async_trait]
+        impl Provider for UsageStreamProvider {
+            async fn chat_with_system(
+                &self,
+                _system_prompt: Option<&str>,
+                _message: &str,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<String> {
+                anyhow::bail!("chat_with_system should not run")
+            }
+
+            async fn chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                anyhow::bail!("chat should not run")
+            }
+
+            fn supports_streaming(&self) -> bool {
+                true
+            }
+
+            fn stream_chat(
+                &self,
+                _request: ChatRequest<'_>,
+                _model: &str,
+                _temperature: Option<f64>,
+                _options: StreamOptions,
+            ) -> futures_util::stream::BoxStream<
+                'static,
+                zeroclaw_providers::traits::StreamResult<StreamEvent>,
+            > {
+                Box::pin(futures_util::stream::iter(vec![
+                    Ok(StreamEvent::TextDelta(StreamChunk::delta("Hi".to_string()))),
+                    Ok(StreamEvent::Usage(TokenUsage {
+                        input_tokens: Some(11),
+                        output_tokens: Some(5),
+                        cached_input_tokens: Some(7),
+                        cache_write_tokens: Some(3),
+                    })),
+                    Ok(StreamEvent::Final),
+                ]))
+            }
+        }
+
+        let messages = [zeroclaw_providers::ChatMessage::user("hello")];
+        let outcome = consume_provider_streaming_response(
+            &UsageStreamProvider,
+            &messages,
+            None,
+            "claude-sonnet-4-6",
+            0.0,
+            None,
+            None,
+        )
+        .await
+        .expect("stream should succeed");
+
+        assert_eq!(outcome.response_text, "Hi");
+        let usage = outcome.usage.expect("streamed usage should be kept");
+        assert_eq!(usage.input_tokens, Some(11));
+        assert_eq!(usage.output_tokens, Some(5));
+        assert_eq!(usage.cached_input_tokens, Some(7));
+        assert_eq!(usage.cache_write_tokens, Some(3));
     }
 }
