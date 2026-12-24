@@ -398,6 +398,7 @@ impl AcpServer {
                         }
                     }),
                 },
+                TurnEvent::Usage { .. } => continue,
                 TurnEvent::Thinking { delta } => JsonRpcNotification {
                     jsonrpc: "2.0",
                     method: "session/update",

@@ -1286,6 +1286,21 @@ impl Agent {
                 }
             };
 
+            let usage = response.usage.clone();
+            let _ = event_tx
+                .send(TurnEvent::Usage {
+                    kind: "tool_loop".to_string(),
+                    iteration: (iteration + 1) as u32,
+                    provider: String::new(),
+                    model: effective_model.clone(),
+                    input_tokens: usage.as_ref().and_then(|u| u.input_tokens),
+                    output_tokens: usage.as_ref().and_then(|u| u.output_tokens),
+                    cache_read_tokens: usage.as_ref().and_then(|u| u.cached_input_tokens),
+                    cache_write_tokens: usage.as_ref().and_then(|u| u.cache_write_tokens),
+                    estimated: false,
+                })
+                .await;
+
             let (text, mut calls) = self.tool_dispatcher.parse_response(&response);
             if calls.is_empty() {
                 let final_text = if text.is_empty() {

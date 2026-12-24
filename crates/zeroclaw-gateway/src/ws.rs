@@ -29,6 +29,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use tracing::debug;
+use zeroclaw_runtime::agent::TurnEvent;
 
 /// Optional connection parameters sent as the first WebSocket message.
 ///
@@ -406,6 +407,43 @@ async fn handle_socket(
     }
 }
 
+fn turn_event_ws_message(event: &TurnEvent, turn_id: &str) -> Option<serde_json::Value> {
+    match event {
+        TurnEvent::Usage {
+            kind,
+            iteration,
+            provider,
+            model,
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            estimated,
+        } => Some(serde_json::json!({
+            "type": "usage",
+            "kind": kind,
+            "turn_id": turn_id,
+            "iteration": iteration,
+            "provider": provider,
+            "model": model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "cache_read_tokens": cache_read_tokens,
+            "cache_write_tokens": cache_write_tokens,
+            "estimated": estimated,
+        })),
+        _ => None,
+    }
+}
+
+fn done_ws_message(full_response: &str, turn_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "done",
+        "full_response": full_response,
+        "turn_id": turn_id,
+    })
+}
+
 /// Process a single chat message through the agent and send the response.
 ///
 /// Uses [`Agent::turn_streamed`] so that intermediate text chunks, tool calls,
@@ -519,6 +557,17 @@ async fn process_chat_message(
                 TurnEvent::ToolResult { id, name, output } => {
                     serde_json::json!({ "type": "tool_result", "id": id, "name": name, "output": output })
                 }
+                TurnEvent::Usage { .. } => {
+                    let mut frame = turn_event_ws_message(&event, &turn_id)
+                        .expect("usage events serialize to websocket frames");
+                    if frame["provider"].as_str().unwrap_or("").is_empty() {
+                        frame["provider"] = serde_json::Value::String(provider_label.clone());
+                    }
+                    if frame["model"].as_str().unwrap_or("").is_empty() {
+                        frame["model"] = serde_json::Value::String(state.model.clone());
+                    }
+                    frame
+                }
             };
             let _ = sender.send(Message::Text(ws_msg.to_string().into())).await;
         }
@@ -592,27 +641,38 @@ async fn process_chat_message(
                 }
             }
 
-            // Fire-and-forget memory consolidation so facts from WS sessions
-            // are extracted to long-term memory (Daily + Core categories).
+            // Consolidate memory before `done` so the usage frame stays on
+            // this turn and can share the same request grouping.
             if state.auto_save {
-                let mem = state.mem.clone();
-                let provider = state.provider.clone();
-                let model = state.model.clone();
-                let user_msg = content.to_string();
-                let assistant_resp = response.clone();
-                tokio::spawn(async move {
-                    if let Err(e) = zeroclaw_memory::consolidation::consolidate_turn(
-                        provider.as_ref(),
-                        &model,
-                        mem.as_ref(),
-                        &user_msg,
-                        &assistant_resp,
-                    )
-                    .await
-                    {
+                match zeroclaw_memory::consolidation::consolidate_turn(
+                    state.provider.as_ref(),
+                    &state.model,
+                    state.mem.as_ref(),
+                    content,
+                    &response,
+                )
+                .await
+                {
+                    Ok(usage) => {
+                        let event = TurnEvent::Usage {
+                            kind: "memory".to_string(),
+                            iteration: 1,
+                            provider: provider_label.clone(),
+                            model: state.model.clone(),
+                            input_tokens: usage.as_ref().and_then(|u| u.input_tokens),
+                            output_tokens: usage.as_ref().and_then(|u| u.output_tokens),
+                            cache_read_tokens: usage.as_ref().and_then(|u| u.cached_input_tokens),
+                            cache_write_tokens: usage.as_ref().and_then(|u| u.cache_write_tokens),
+                            estimated: false,
+                        };
+                        if let Some(frame) = turn_event_ws_message(&event, &turn_id) {
+                            let _ = sender.send(Message::Text(frame.to_string().into())).await;
+                        }
+                    }
+                    Err(e) => {
                         tracing::debug!("WS memory consolidation skipped: {e}");
                     }
-                });
+                }
             }
 
             // Send chunk_reset so the client clears any accumulated draft
@@ -620,10 +680,7 @@ async fn process_chat_message(
             let reset = serde_json::json!({ "type": "chunk_reset" });
             let _ = sender.send(Message::Text(reset.to_string().into())).await;
 
-            let done = serde_json::json!({
-                "type": "done",
-                "full_response": response,
-            });
+            let done = done_ws_message(&response, &turn_id);
             let _ = sender.send(Message::Text(done.to_string().into())).await;
 
             // Set session state to idle
@@ -679,6 +736,7 @@ async fn process_chat_message(
 mod tests {
     use super::*;
     use axum::http::HeaderMap;
+    use zeroclaw_runtime::agent::TurnEvent;
 
     #[test]
     fn extract_ws_token_from_authorization_header() {
@@ -754,5 +812,56 @@ mod tests {
             "zeroclaw.v1, bearer.zc_tok, other".parse().unwrap(),
         );
         assert_eq!(extract_ws_token(&headers, None), Some("zc_tok"));
+    }
+
+    #[test]
+    fn usage_event_serializes_before_done() {
+        let event = TurnEvent::Usage {
+            kind: "tool_loop".to_string(),
+            iteration: 1,
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            input_tokens: Some(1200),
+            output_tokens: Some(80),
+            cache_read_tokens: Some(900),
+            cache_write_tokens: Some(0),
+            estimated: false,
+        };
+        let usage = turn_event_ws_message(&event, "turn-abc").expect("usage frames are forwarded");
+        assert_eq!(usage["type"], "usage");
+        assert_eq!(usage["kind"], "tool_loop");
+        assert_eq!(usage["turn_id"], "turn-abc");
+        assert_eq!(usage["iteration"], 1);
+        assert_eq!(usage["provider"], "anthropic");
+        assert_eq!(usage["model"], "claude-sonnet-4-6");
+        assert_eq!(usage["input_tokens"], 1200);
+        assert_eq!(usage["output_tokens"], 80);
+        assert_eq!(usage["cache_read_tokens"], 900);
+        assert_eq!(usage["cache_write_tokens"], 0);
+        assert_eq!(usage["estimated"], false);
+
+        let done = done_ws_message("Hello world", "turn-abc");
+        assert_eq!(done["type"], "done");
+        assert_eq!(done["full_response"], "Hello world");
+        assert_eq!(done["turn_id"], "turn-abc");
+    }
+
+    #[test]
+    fn missing_usage_still_emits_null_token_fields() {
+        let event = TurnEvent::Usage {
+            kind: "tool_loop".to_string(),
+            iteration: 1,
+            provider: "anthropic".to_string(),
+            model: "claude-sonnet-4-6".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            estimated: false,
+        };
+        let usage = turn_event_ws_message(&event, "turn-missing").unwrap();
+        assert!(usage["input_tokens"].is_null());
+        assert!(usage["output_tokens"].is_null());
+        assert_eq!(usage["estimated"], false);
     }
 }
