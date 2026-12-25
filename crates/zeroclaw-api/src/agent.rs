@@ -24,4 +24,17 @@ pub enum TurnEvent {
         name: String,
         output: String,
     },
+    /// Token usage for one model call. Token fields are null when the provider
+    /// returned no usage. `estimated` is false unless counts were inferred.
+    Usage {
+        kind: String,
+        iteration: u32,
+        provider: String,
+        model: String,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        estimated: bool,
+    },
 }

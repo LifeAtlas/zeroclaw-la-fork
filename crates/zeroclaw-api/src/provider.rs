@@ -58,6 +58,8 @@ pub struct TokenUsage {
     /// Tokens served from the provider's prompt cache (Anthropic `cache_read_input_tokens`,
     /// OpenAI `prompt_tokens_details.cached_tokens`).
     pub cached_input_tokens: Option<u64>,
+    /// Tokens written into the provider's prompt cache (Anthropic `cache_creation_input_tokens`).
+    pub cache_write_tokens: Option<u64>,
 }
 
 /// An LLM response that may contain text, tool calls, or both.
@@ -196,6 +198,8 @@ pub enum StreamEvent {
     PreExecutedToolCall { name: String, args: String },
     /// The result of a pre-executed tool call.
     PreExecutedToolResult { name: String, output: String },
+    /// Token usage for the completed provider call. Emitted before `Final` when known.
+    Usage(TokenUsage),
     /// Stream has completed.
     Final,
 }

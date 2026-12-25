@@ -11,7 +11,7 @@
 use crate::conflict;
 use crate::importance;
 use crate::traits::{Memory, MemoryCategory};
-use zeroclaw_api::provider::Provider;
+use zeroclaw_api::provider::{ChatMessage, ChatRequest, Provider, TokenUsage};
 
 /// Output of consolidation extraction.
 #[derive(Debug, serde::Deserialize)]
@@ -58,7 +58,7 @@ pub async fn consolidate_turn(
     memory: &dyn Memory,
     user_message: &str,
     assistant_response: &str,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<TokenUsage>> {
     let turn_text = format!(
         "User: {}\nAssistant: {}",
         strip_media_markers(user_message),
@@ -82,14 +82,22 @@ pub async fn consolidate_turn(
     // Low temperature for consolidation — we want deterministic
     // summarization, not creative rewrites.
     const CONSOLIDATION_TEMPERATURE: f64 = 0.1;
-    let raw = provider
-        .chat_with_system(
-            Some(CONSOLIDATION_SYSTEM_PROMPT),
-            &truncated,
+    let messages = [
+        ChatMessage::system(CONSOLIDATION_SYSTEM_PROMPT),
+        ChatMessage::user(truncated),
+    ];
+    let chat = provider
+        .chat(
+            ChatRequest {
+                messages: &messages,
+                tools: None,
+            },
             model,
             Some(CONSOLIDATION_TEMPERATURE),
         )
         .await?;
+    let usage = chat.usage.clone();
+    let raw = chat.text.unwrap_or_default();
 
     let result: ConsolidationResult = parse_consolidation_response(&raw, &turn_text);
 
@@ -140,7 +148,7 @@ pub async fn consolidate_turn(
             .await?;
     }
 
-    Ok(())
+    Ok(usage)
 }
 
 /// Parse the LLM's consolidation response, with fallback for malformed JSON.
